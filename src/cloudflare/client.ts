@@ -23,7 +23,7 @@ import type {
 	Zone,
 } from "../lib/types";
 import { LoadBalancerPoolSchema } from "../lib/types";
-import type { VariablesOf } from "./gql/client";
+import type { ResultOf, VariablesOf } from "./gql/client";
 import {
 	AdaptiveMetricsQuery,
 	CacheMissMetricsQuery,
@@ -35,6 +35,7 @@ import {
 	HostnameHttpMetricsQuery,
 	HTTPMetricsQuery,
 	HTTPMetricsQueryNoBots,
+	LoadBalancerMetricsPackedStorageQuery,
 	LoadBalancerMetricsQuery,
 	LogpushAccountMetricsQuery,
 	LogpushZoneMetricsQuery,
@@ -77,6 +78,27 @@ function graphQLQueryError(query: string, error: CombinedError): GraphQLError {
 		error.graphQLErrors ?? [],
 		{ context: { query } },
 	);
+}
+
+type LoadBalancerZone = NonNullable<
+	NonNullable<ResultOf<typeof LoadBalancerMetricsQuery>["viewer"]>["accounts"]
+>[number]["zones"][number];
+type PackedLoadBalancerZone = NonNullable<
+	NonNullable<
+		ResultOf<typeof LoadBalancerMetricsPackedStorageQuery>["viewer"]
+	>["accounts"]
+>[number]["zones"][number];
+
+/**
+ * Tells apart zones from the packed and unpacked load balancer queries.
+ *
+ * @param zone Zone from either load balancer query.
+ * @returns True when the zone came from the packed storage query.
+ */
+function isPackedLoadBalancerZone(
+	zone: LoadBalancerZone | PackedLoadBalancerZone,
+): zone is PackedLoadBalancerZone {
+	return "poolRequests" in zone;
 }
 
 /**
@@ -417,6 +439,7 @@ export class CloudflareMetricsClient {
 				issuer: z.string().optional(),
 				status: z.string().optional(),
 				expires_on: z.string().optional(),
+				signature: z.string().optional(),
 			})
 			.passthrough();
 
@@ -453,6 +476,7 @@ export class CloudflareMetricsClient {
 						status: certData.status ?? pack.status ?? "",
 						issuer: certData.issuer ?? "unknown",
 						expiresOn: certData.expires_on ?? "",
+						signatureAlgorithm: certData.signature ?? "unknown",
 						hosts: pack.hosts,
 					});
 				}
@@ -3121,20 +3145,32 @@ export class CloudflareMetricsClient {
 		packedMetricStorage: boolean,
 		observationSink?: ColumnarObservationSink,
 	): Promise<MetricDefinition[]> {
-		const result = await this.gql.query(LoadBalancerMetricsQuery, {
+		const variables = {
 			accountID: accountId,
 			zoneIDs: zoneIds,
 			mintime: timeRange.mintime,
 			maxtime: timeRange.maxtime,
 			limit: this.config.queryLimit,
-			packed: packedMetricStorage,
-		});
-
-		if (result.error) {
-			throw new GraphQLError(
-				"Failed to fetch load balancer metrics",
-				result.error.graphQLErrors ?? [],
-				{ context: { zone_ids: zoneIds } },
+		};
+		let zonesData: ReadonlyArray<LoadBalancerZone | PackedLoadBalancerZone>;
+		if (packedMetricStorage) {
+			const result = await this.gql.query(
+				LoadBalancerMetricsPackedStorageQuery,
+				variables,
+			);
+			if (result.error) {
+				throw graphQLQueryError("load-balancer-metrics", result.error);
+			}
+			zonesData = (result.data?.viewer?.accounts ?? []).flatMap(
+				(accountData) => accountData.zones ?? [],
+			);
+		} else {
+			const result = await this.gql.query(LoadBalancerMetricsQuery, variables);
+			if (result.error) {
+				throw graphQLQueryError("load-balancer-metrics", result.error);
+			}
+			zonesData = (result.data?.viewer?.accounts ?? []).flatMap(
+				(accountData) => accountData.zones ?? [],
 			);
 		}
 
@@ -3179,13 +3215,18 @@ export class CloudflareMetricsClient {
 		// Track seen policies to dedupe info metric
 		const seenPolicies = new Set<string>();
 
-		for (const zoneData of (result.data?.viewer?.accounts ?? []).flatMap(
-			(accountData) => accountData.zones ?? [],
-		)) {
+		for (const zoneData of zonesData) {
 			const zoneName = findZoneName(zoneData.zoneTag, zones);
+			let packed: PackedLoadBalancerZone | undefined;
+			let unpacked: LoadBalancerZone | undefined;
+			if (isPackedLoadBalancerZone(zoneData)) {
+				packed = zoneData;
+			} else {
+				unpacked = zoneData;
+			}
 
 			// Pool requests, RTT, steering policy, origins selected from groups
-			for (const group of zoneData.loadBalancingRequestsAdaptiveGroups ?? []) {
+			for (const group of unpacked?.loadBalancingRequestsAdaptiveGroups ?? []) {
 				const dim = group.dimensions;
 				if (group.count != null && group.count > 0) {
 					poolRequests.values.push({
@@ -3241,7 +3282,7 @@ export class CloudflareMetricsClient {
 				}
 			}
 
-			for (const group of zoneData.poolRequests ?? []) {
+			for (const group of packed?.poolRequests ?? []) {
 				const dim = group.dimensions;
 				if (group.count != null && group.count > 0) {
 					poolRequests.values.push({
@@ -3256,7 +3297,7 @@ export class CloudflareMetricsClient {
 				}
 			}
 
-			for (const group of zoneData.poolRtt ?? []) {
+			for (const group of packed?.poolRtt ?? []) {
 				const dim = group.dimensions;
 				if (
 					group.count != null &&
@@ -3275,7 +3316,7 @@ export class CloudflareMetricsClient {
 				}
 			}
 
-			for (const group of zoneData.originsSelected ?? []) {
+			for (const group of packed?.originsSelected ?? []) {
 				const dim = group.dimensions;
 				if (
 					group.count != null &&
@@ -3293,7 +3334,7 @@ export class CloudflareMetricsClient {
 				}
 			}
 
-			for (const group of zoneData.steeringPolicies ?? []) {
+			for (const group of packed?.steeringPolicies ?? []) {
 				const dim = group.dimensions;
 				const lbName = dim?.lbName ?? "";
 				const policyKey = `${zoneName}\x00${lbName}`;
@@ -3318,6 +3359,9 @@ export class CloudflareMetricsClient {
 			// Pool health from adaptive
 			for (const lb of zoneData.loadBalancingRequestsAdaptive ?? []) {
 				for (const pool of lb.pools ?? []) {
+					// The fallback entry ignores health and always reads healthy. It shares
+					// its pool's name, so it would mask that pool when gauges are merged.
+					if (pool.id === "fallback") continue;
 					poolHealth.values.push({
 						labels: {
 							zone: zoneName,
@@ -3688,6 +3732,9 @@ export class CloudflareMetricsClient {
 				certStatus.values.push({
 					labels: {
 						zone: zone.name,
+						certificate_id: cert.id,
+						hosts: cert.hosts.toSorted().join(","),
+						signature_algorithm: cert.signatureAlgorithm,
 						type: cert.type,
 						issuer: cert.issuer,
 						status: cert.status,
@@ -3730,6 +3777,9 @@ export class CloudflareMetricsClient {
 				certStatus.values.push({
 					labels: {
 						zone: zone.name,
+						certificate_id: cert.id,
+						hosts: cert.hosts.toSorted().join(","),
+						signature_algorithm: cert.signatureAlgorithm,
 						type: cert.type,
 						issuer: cert.issuer,
 						status: cert.status,
